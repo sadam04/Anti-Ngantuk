@@ -22,7 +22,7 @@ h1{font-size:1.25rem;letter-spacing:.2px}
 @keyframes pulse{to{box-shadow:0 0 0 6px rgba(255,77,79,.35)}}
 @media(prefers-reduced-motion:reduce){.stage.bad{animation:none}}
 canvas{width:100%;height:100%;display:block}
-video{display:none}
+video{position:absolute;width:2px;height:2px;opacity:0;pointer-events:none}
 .hud{position:absolute;left:0;right:0;top:0;padding:12px;display:flex;justify-content:space-between;pointer-events:none}
 .chip{background:rgba(13,21,32,.82);border-radius:999px;padding:5px 12px;font-size:.85rem;display:flex;gap:8px;align-items:center}
 .dot{width:10px;height:10px;border-radius:50%;background:var(--mut)}
@@ -133,13 +133,12 @@ function beepStop(){if(!alarmOn)return;alarmOn=false;clearInterval(sirenT);try{o
 $('test').onclick=()=>{beepStart();setTimeout(beepStop,1200)};
 
 // ---------- Kamera & model ----------
-let lm,stream,running=false,wake,closedSince=null,lastT=0,fpsAvg=0;
+let lastTs=0,lm,stream,running=false,wake,closedSince=null,lastT=0,fpsAvg=0;
 async function loadModel(){
   const fs=await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm");
   const base={modelAssetPath:"https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task"};
   const opt={runningMode:"VIDEO",numFaces:1,outputFaceBlendshapes:true};
-  try{lm=await FaceLandmarker.createFromOptions(fs,{...opt,baseOptions:{...base,delegate:"GPU"}})}
-  catch(e){lm=await FaceLandmarker.createFromOptions(fs,{...opt,baseOptions:{...base,delegate:"CPU"}})}
+  lm=await FaceLandmarker.createFromOptions(fs,{...opt,baseOptions:{...base,delegate:"CPU"}});
 }
 $('start').onclick=async()=>{
   $('err').textContent='';$('start').disabled=true;$('start').textContent='Memuat model…';
@@ -172,6 +171,8 @@ function setState(cls,txt){stage.className='stage '+cls;$('status').textContent=
 // landmark mata (FaceMesh)
 const EYE_R=[33,7,163,144,145,153,154,155,133,173,157,158,159,160,161,246];
 const EYE_L=[362,382,381,380,374,373,390,249,263,466,388,387,386,385,384,398];
+const EYE_R6=[33,160,158,133,153,144],EYE_L6=[362,385,387,263,373,380];
+function ear(p,i){const d=(a,b)=>Math.hypot((p[a].x-p[b].x)*cv.width,(p[a].y-p[b].y)*cv.height);return (d(i[1],i[5])+d(i[2],i[4]))/(2*d(i[0],i[3]))}
 function box(pts,idx){let x1=1e9,y1=1e9,x2=-1e9,y2=-1e9;for(const i of idx){const p=pts[i];x1=Math.min(x1,p.x);x2=Math.max(x2,p.x);y1=Math.min(y1,p.y);y2=Math.max(y2,p.y)}
   const W=cv.width,H=cv.height,px=(x2-x1)*W*.35,py=Math.max((y2-y1)*H*.9,(x2-x1)*W*.18);
   return {x:x1*W-px,y:y1*H-py,w:(x2-x1)*W+2*px,h:(y2-y1)*H+2*py}}
@@ -194,17 +195,20 @@ function loop(now){
   const dt=now-lastT;lastT=now;if(dt>0)fpsAvg=fpsAvg*.9+(1000/dt)*.1;$('fps').textContent=Math.round(fpsAvg)+' fps';
   // gambar cermin
   ctx.save();ctx.translate(cv.width,0);ctx.scale(-1,1);ctx.drawImage(vid,0,0,cv.width,cv.height);ctx.restore();
-  const res=lm.detectForVideo(vid,now);
+  let res;
+  try{const ts=Math.max(now,lastTs+1);res=lm.detectForVideo(vid,ts);lastTs=ts}
+  catch(e){setState('warn','Error deteksi');$('eyeTxt').textContent=String(e.message||e).slice(0,90);return}
   const dur=cfg.dur,thr=threshold();$('thrV').textContent=thr.toFixed(2);
   if(!res.faceLandmarks?.length){
     closedSince=null;beepStop();$('alert').classList.remove('on');
-    $('fill').style.width='0';$('eyeTxt').textContent='Wajah tidak terdeteksi';$('timeTxt').textContent='';$('openV').textContent='–';
+    $('fill').style.width='0';$('eyeTxt').textContent='Wajah tidak terdeteksi - dekatkan wajah & tambah cahaya';$('timeTxt').textContent='';$('openV').textContent='–';
     setState('warn','Mencari wajah…');return;
   }
   const pts=res.faceLandmarks[0].map(p=>({x:1-p.x,y:p.y})); // cerminkan x
-  const bs=res.faceBlendshapes[0].categories;
-  const g=n=>bs.find(c=>c.categoryName===n)?.score??0;
-  const blink=(g('eyeBlinkLeft')+g('eyeBlinkRight'))/2;
+  const bsl=res.faceBlendshapes?.[0]?.categories;
+  let blink;
+  if(bsl?.length){const g=n=>bsl.find(c=>c.categoryName===n)?.score??0;blink=(g('eyeBlinkLeft')+g('eyeBlinkRight'))/2}
+  else{const e=(ear(pts,EYE_R6)+ear(pts,EYE_L6))/2;blink=Math.min(1,Math.max(0,1-(e-.12)/.18))}
   $('openV').textContent=Math.round((1-blink)*100)+'%';
   const closed=blink>=thr;
   const t=performance.now();
@@ -213,6 +217,7 @@ function loop(now){
   const alarm=el>=dur;
   const color=alarm?'#ff4d4f':closed?'#ffb000':'#3ddc97';
   lock(box(pts,EYE_R),color,closed);lock(box(pts,EYE_L),color,closed);
+  ctx.fillStyle=color;for(const i of [...EYE_R,...EYE_L]){ctx.beginPath();ctx.arc(pts[i].x*cv.width,pts[i].y*cv.height,1.8,0,7);ctx.fill()}
   const pct=Math.min(100,el/dur*100);
   $('fill').style.width=pct+'%';$('fill').style.background=color;
   $('timeTxt').textContent=el.toFixed(1)+' / '+dur.toFixed(1)+' dtk';
